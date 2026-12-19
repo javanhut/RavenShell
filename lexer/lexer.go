@@ -337,7 +337,7 @@ func (l *Lexer) scanToken() token.Token {
 			return l.scanRedirFrom(start)
 		}
 		return token.Token{Type: token.INTEGER, Literal: l.input[start:l.pos]}
-	} else if unicode.IsLetter(rune(ch)) || ch == '_' {
+	} else if isAlphanumeric(ch) {
 		start := l.pos
 		for {
 			c := l.peek()
@@ -453,8 +453,11 @@ func (l *Lexer) scanRedirFrom(start int) token.Token {
 	return token.Token{Type: token.REDIR, Literal: l.input[start:l.pos]}
 }
 
+// isAlphanumeric reports whether ch belongs to a word. Every byte of a
+// character outside ASCII does, so the character stays whole: taken one by one
+// its bytes would pass for other characters.
 func isAlphanumeric(ch byte) bool {
-	return unicode.IsLetter(rune(ch)) || unicode.IsDigit(rune(ch)) || ch == '_'
+	return ch >= utf8.RuneSelf || unicode.IsLetter(rune(ch)) || unicode.IsDigit(rune(ch)) || ch == '_'
 }
 
 // isFlagTerminator reports whether ch ends a command flag token. Flags run

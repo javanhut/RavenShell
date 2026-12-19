@@ -1,8 +1,10 @@
 package main
 
 import (
-	"ravenshell/evaluator"
+	"os"
 	"testing"
+
+	"ravenshell/evaluator"
 )
 
 func TestRunSourceReturnsStatusAndExitRequest(t *testing.T) {
@@ -29,6 +31,14 @@ func TestInputIncomplete(t *testing.T) {
 		{`echo "hello world"`, false, "balanced double quote"},
 		{"print \"\"\"hello\nworld\"\"\"", false, "balanced triple quote"},
 		{"echo 'literal'", false, "balanced single quote"},
+		{`echo 'crow'\''s file'`, false, "escaped apostrophe between quoted parts"},
+		{`echo 'crow\'s file'`, false, "escaped apostrophe in single quotes"},
+		{`echo 'crow'"'"'s file'`, false, "mixed quoting"},
+		{`echo \" \' \( \| \\`, false, "escaped syntax is literal"},
+		{`echo 'crow'\''s
+file'`, false, "continued single quote closed on second line"},
+		{`echo 'crow'\''s' \
+"file"`, false, "line splice after escaped apostrophe"},
 		{"for x in [1, 2] { echo x }", false, "balanced brackets/braces"},
 		{"echo foo &", false, "trailing single & is background (complete)"},
 		{"echo a && echo b", false, "&& with a right-hand side"},
@@ -39,6 +49,12 @@ func TestInputIncomplete(t *testing.T) {
 		{`echo "unterminated`, true, "open double quote"},
 		{"print \"\"\"unterminated", true, "open triple quote"},
 		{"echo 'unterminated", true, "open single quote"},
+		{`echo 'crow'\''s`, true, "open quote after escaped apostrophe"},
+		{`echo 'crow\'`, true, "escaped apostrophe does not close quote"},
+		{`echo 'crow'\''s
+file`, true, "still open on second line"},
+		{`echo \\"open`, true, "escaped backslash leaves quote active"},
+		{`echo \# "open`, true, "escaped hash does not start comment"},
 		{"for x in [1, 2] {", true, "open brace"},
 		{"echo (1 + 2", true, "open paren"},
 		{"echo [1, 2", true, "open bracket"},
@@ -55,6 +71,28 @@ func TestInputIncomplete(t *testing.T) {
 	for _, c := range cases {
 		if got := inputIncomplete(c.src); got != c.want {
 			t.Errorf("inputIncomplete(%q) = %v, want %v (%s)", c.src, got, c.want, c.note)
+		}
+	}
+}
+
+func TestQuotedPaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("RAVEN_QUOTE_TEST", "mixed")
+	for _, tc := range []struct{ word, name string }{
+		{`'crow'\''s file'`, "crow's file"},
+		{`'raven\'s file'`, "raven's file"},
+		{`'literal $RAVEN_QUOTE_TEST'"'$RAVEN_QUOTE_TEST"`, "literal $RAVEN_QUOTE_TEST'mixed"},
+	} {
+		src := "print " + tc.word + " > " + tc.word
+		if result := runSource(evaluator.New(), src, ""); result.status != 0 {
+			t.Errorf("%q returned status %d", src, result.status)
+			continue
+		}
+		got, err := os.ReadFile(tc.name)
+		if err != nil {
+			t.Error(err)
+		} else if string(got) != tc.name+"\n" {
+			t.Errorf("%q wrote %q, want %q", src, got, tc.name+"\n")
 		}
 	}
 }

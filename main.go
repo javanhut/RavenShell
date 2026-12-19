@@ -186,11 +186,10 @@ func inputIncomplete(src string) bool {
 	depth := 0
 	var inString byte // 0, '\'' or '"'
 	triple := false
-	lastMeaningful := -1
+	needsMore := false
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inString != 0 {
-			lastMeaningful = i
 			if c == '\\' {
 				i++
 				continue
@@ -211,7 +210,23 @@ func inputIncomplete(src string) bool {
 			if triple {
 				i += 2
 			}
-			lastMeaningful = i
+			needsMore = false
+		case '\\':
+			// Match the lexer: an unquoted escape makes the next byte
+			// literal, except at a line boundary where it splices lines.
+			needsMore = true
+			if i+1 < len(src) && src[i+1] != '\n' && src[i+1] != '\r' {
+				i++
+				needsMore = false
+			}
+		case '|':
+			needsMore = true
+		case '&':
+			// A lone & backgrounds a command. Only && needs a right side.
+			needsMore = i+1 < len(src) && src[i+1] == '&'
+			if needsMore {
+				i++
+			}
 		case '#':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -220,36 +235,18 @@ func inputIncomplete(src string) bool {
 			// Whitespace is not meaningful for trailing-operator detection.
 		case '{', '(', '[':
 			depth++
-			lastMeaningful = i
+			needsMore = false
 		case '}', ')', ']':
 			if depth > 0 {
 				depth--
 			}
-			lastMeaningful = i
+			needsMore = false
 		default:
-			lastMeaningful = i
+			needsMore = false
 		}
 	}
 
-	if depth > 0 || inString != 0 {
-		return true
-	}
-	if lastMeaningful < 0 {
-		return false
-	}
-
-	switch src[lastMeaningful] {
-	case '\\':
-		// Trailing line-continuation backslash.
-		return true
-	case '|':
-		// Trailing pipe (`|` or `||`) always needs a right-hand command.
-		return true
-	case '&':
-		// `&&` continues; a lone `&` is the background operator (complete).
-		return lastMeaningful > 0 && src[lastMeaningful-1] == '&'
-	}
-	return false
+	return depth > 0 || inString != 0 || needsMore
 }
 
 // runScript executes a .rsh script file

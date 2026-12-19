@@ -103,7 +103,9 @@ func (m *miniTerm) escape(s string) int {
 			n = v
 		}
 	}
-	m.wrapPending = false
+	if final != 'h' { // setting a mode does not move the cursor
+		m.wrapPending = false
+	}
 	switch final {
 	case 'A': // cursor up
 		m.row -= n
@@ -291,5 +293,25 @@ func TestDrawNewlineAfterFullRow(t *testing.T) {
 	term.write(r.renderEscapes(cols, line, 8, ""))
 	if term.row != 1 || term.col != 0 {
 		t.Fatalf("cursor at (%d,%d), want (1,0)", term.row, term.col)
+	}
+}
+
+// Wide characters take two cells and wrap whole; accents take none.
+func TestLayoutCountsCells(t *testing.T) {
+	for _, tc := range []struct {
+		text     string
+		row, col int
+	}{
+		{"abc", 0, 5},
+		{"é日b", 0, 6},
+		{"e\u0301b", 0, 4},
+		{"日本語日", 0, 10}, // exactly full: the wrap is pending
+		{"a日本語日", 1, 2}, // one cell left over, too narrow for the last
+		{"🙂❯", 0, 5},
+	} {
+		runes := []rune(tc.text)
+		if row, col := layout(10, 2, runes, len(runes)); row != tc.row || col != tc.col {
+			t.Errorf("%q ends at %d,%d, want %d,%d", tc.text, row, col, tc.row, tc.col)
+		}
 	}
 }

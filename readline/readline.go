@@ -10,7 +10,6 @@ import (
 	"ravenshell/ansi"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -28,6 +27,7 @@ const (
 	keyCtrlC     = 3
 	keyCtrlD     = 4
 	keyCtrlE     = 5
+	keyNewline   = 10
 	keyCtrlK     = 11
 	keyCtrlL     = 12
 	keyCtrlR     = 18
@@ -86,7 +86,6 @@ type Readline struct {
 	commands        []string        // Built-in commands for completion
 	cwd             func() string   // Function to get current working directory
 	commandProvider func() []string // Dynamic command names (functions, PATH executables)
-	cprDisabled     bool            // true once the terminal proves it ignores Cursor Position Reports
 
 	// Multi-line redraw bookkeeping. The editable region (prompt + line +
 	// autosuggestion) can wrap across several terminal rows; draw uses these to
@@ -243,20 +242,24 @@ func (r *Readline) ReadLine() (string, error) {
 
 	// If the previous command's output left the cursor mid-line (no trailing
 	// newline), move to a fresh line so the prompt always starts at column 1.
-	r.ensureFreshLine()
+	ensureFreshLine()
 
 	r.openPrompt()
 
-	buf := make([]byte, 3)
+	buf := make([]byte, 1)
+	var typed typedRune
 	for {
-		n, err := os.Stdin.Read(buf[:1])
+		n, err := os.Stdin.Read(buf)
 		if err != nil || n == 0 {
 			fmt.Println()
 			return "", err
 		}
 
+		ch, isText := typed.add(buf[0])
 		switch buf[0] {
-		case keyEnter:
+		// Enter typed while a command was still running arrives as a newline:
+		// the terminal was in line mode then, and translated it.
+		case keyEnter, keyNewline:
 			// Redraw without the autosuggestion before committing the line.
 			r.draw(line, len(line), "")
 			fmt.Print("\r\n")
@@ -437,15 +440,35 @@ func (r *Readline) ReadLine() (string, error) {
 
 		default:
 			// Regular character
-			if buf[0] >= 32 && buf[0] < 127 {
+			if isText {
 				// Insert character at cursor position
-				ch := rune(buf[0])
 				line = append(line[:pos], append([]rune{ch}, line[pos:]...)...)
 				pos++
 				r.refresh(line, pos)
 			}
 		}
 	}
+}
+
+// typedRune puts together a character typed outside a paste, whose UTF-8 bytes
+// come in one at a time. Reading ahead for the rest of it could take a key, or
+// a byte meant for the next command.
+type typedRune []byte
+
+// add takes the next byte of input and returns the character it completes. ok
+// is false for part of a character, a control character, and a byte that is
+// not UTF-8, which the line cannot hold.
+func (t *typedRune) add(b byte) (ch rune, ok bool) {
+	if utf8.RuneStart(b) {
+		*t = (*t)[:0] // the one before was cut short
+	}
+	*t = append(*t, b)
+	if !utf8.FullRune(*t) {
+		return 0, false
+	}
+	ch, _ = utf8.DecodeRune(*t)
+	*t = (*t)[:0]
+	return ch, ch != utf8.RuneError && !unicode.IsControl(ch)
 }
 
 // readCSI reads the remainder of a CSI sequence (the ESC has already been
@@ -521,74 +544,34 @@ func pasteRunes(text string) []rune {
 
 // ensureFreshLine guarantees the cursor is at the start of a line before the
 // prompt is drawn, so a previous command whose output lacked a trailing newline
-// does not leave the prompt appended to that output. It asks the terminal for
-// the cursor's column via a Cursor Position Report; a terminal that does not
-// answer is asked only once and then left alone. The terminal must already be
-// in raw mode (ReadLine puts it there) for the reply to be readable.
-func (r *Readline) ensureFreshLine() {
-	if r.cprDisabled {
-		return
-	}
-	col, ok := r.cursorColumn()
-	if !ok {
-		// The terminal didn't report a position; don't keep probing it.
-		r.cprDisabled = true
-		return
-	}
-	if col > 1 {
-		fmt.Print("\r\n")
+// does not leave the prompt appended to that output.
+//
+// It must not ask the terminal where the cursor is: the answer comes in on
+// stdin behind whatever the user has typed ahead, and reading up to it takes
+// keystrokes that belong to the line being edited, or to the next command.
+func ensureFreshLine() {
+	if cols, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+		fmt.Print(freshLine(cols))
 	}
 }
 
-// cursorColumn queries the terminal for the cursor's 1-based column using a
-// Cursor Position Report (CPR): it writes ESC [ 6 n and reads the terminal's
-// ESC [ row ; col R reply. It returns the column and true on success, or 0 and
-// false if the reply is missing or malformed.
-func (r *Readline) cursorColumn() (int, bool) {
-	// With stdout redirected the query never reaches the terminal and the
-	// reply never comes, so the read below would block eating keystrokes.
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
-		return 0, false
+// freshLine returns the output that puts the cursor at the start of an empty
+// line on a terminal cols wide, wherever it was (the trick zsh and fish use).
+// A row's worth of spaces exactly fills an empty line, leaving the wrap
+// pending, so the carriage return stays on it; from any other column they
+// spill onto the next line, and the carriage return goes to the start of that.
+// Wrapping is switched on first: with it left off by the last command, nothing
+// would spill, and the prompt would erase that command's output.
+//
+// A terminal that wraps at once instead of leaving it pending (terminfo without
+// xenl: ansi, sun, cygwin) shows a blank line above the prompt, and loses
+// nothing. So does one that does not say how wide it is (cols is 0): any guess
+// that is too narrow would erase the output it is meant to keep.
+func freshLine(cols int) string {
+	if cols <= 0 {
+		return "\r\n"
 	}
-	if _, err := os.Stdout.WriteString("\x1b[6n"); err != nil {
-		return 0, false
-	}
-
-	// Read the reply byte by byte up to the terminating 'R'. The cap guards
-	// against a terminal that never sends 'R'.
-	var resp []byte
-	b := make([]byte, 1)
-	for range 16 {
-		n, err := os.Stdin.Read(b)
-		if err != nil || n == 0 {
-			return 0, false
-		}
-		resp = append(resp, b[0])
-		if b[0] == 'R' {
-			break
-		}
-	}
-	return parseCursorColumn(string(resp))
-}
-
-// parseCursorColumn extracts the column from a Cursor Position Report of the
-// form "ESC [ row ; col R" (leading bytes before '[' are ignored). It returns
-// the 1-based column and true, or 0 and false if resp is not a valid report.
-func parseCursorColumn(resp string) (int, bool) {
-	i := strings.IndexByte(resp, '[')
-	j := strings.IndexByte(resp, 'R')
-	if i < 0 || j < 0 || j <= i {
-		return 0, false
-	}
-	parts := strings.Split(resp[i+1:j], ";")
-	if len(parts) != 2 {
-		return 0, false
-	}
-	col, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err != nil || col < 1 {
-		return 0, false
-	}
-	return col, true
+	return "\033[?7h" + strings.Repeat(" ", cols) + "\r\033[K"
 }
 
 // reverseSearch runs an incremental reverse history search (Ctrl-R). It returns
@@ -611,13 +594,15 @@ func (r *Readline) reverseSearch(original []rune) ([]rune, int, bool) {
 	render()
 
 	buf := make([]byte, 1)
+	var typed typedRune
 	for {
 		n, err := os.Stdin.Read(buf)
 		if err != nil || n == 0 {
 			return []rune(match), len([]rune(match)), false
 		}
+		ch, isText := typed.add(buf[0])
 		switch b := buf[0]; {
-		case b == keyEnter:
+		case b == keyEnter || b == keyNewline:
 			if match != "" {
 				return []rune(match), len([]rune(match)), true
 			}
@@ -645,10 +630,13 @@ func (r *Readline) reverseSearch(original []rune) ([]rune, int, bool) {
 			matchIdx, match = find(len(r.history) - 1)
 			render()
 
-		case b >= 32 && b < 127:
-			query = append(query, rune(b))
+		case isText:
+			query = append(query, ch)
 			matchIdx, match = find(len(r.history) - 1)
 			render()
+
+		case b >= utf8.RuneSelf:
+			// Part of a character.
 
 		default:
 			// Any other key accepts the current match for editing.
@@ -731,12 +719,60 @@ func layout(cols, plen int, runes []rune, n int) (row, col int) {
 			row, col = row+1, 0
 			continue
 		}
-		if col >= cols {
+		// A wide character that does not fit in the last column wraps whole.
+		w := runeWidth(r)
+		if col+w > cols {
 			row, col = row+1, 0
 		}
-		col++
+		col += w
 	}
 	return row, col
+}
+
+// wide holds the characters a terminal gives two cells: East Asian wide and
+// fullwidth ones, and emoji.
+var wide = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{0x1100, 0x115f, 1}, {0x231a, 0x231b, 1}, {0x2329, 0x232a, 1}, {0x23e9, 0x23ec, 1},
+		{0x23f0, 0x23f0, 1}, {0x23f3, 0x23f3, 1}, {0x25fd, 0x25fe, 1}, {0x2614, 0x2615, 1},
+		{0x2630, 0x2637, 1}, {0x2648, 0x2653, 1}, {0x267f, 0x267f, 1}, {0x268a, 0x268f, 1},
+		{0x2693, 0x2693, 1}, {0x26a1, 0x26a1, 1}, {0x26aa, 0x26ab, 1}, {0x26bd, 0x26be, 1},
+		{0x26c4, 0x26c5, 1}, {0x26ce, 0x26ce, 1}, {0x26d4, 0x26d4, 1}, {0x26ea, 0x26ea, 1},
+		{0x26f2, 0x26f3, 1}, {0x26f5, 0x26f5, 1}, {0x26fa, 0x26fa, 1}, {0x26fd, 0x26fd, 1},
+		{0x2705, 0x2705, 1}, {0x270a, 0x270b, 1}, {0x2728, 0x2728, 1}, {0x274c, 0x274c, 1},
+		{0x274e, 0x274e, 1}, {0x2753, 0x2755, 1}, {0x2757, 0x2757, 1}, {0x2795, 0x2797, 1},
+		{0x27b0, 0x27b0, 1}, {0x27bf, 0x27bf, 1}, {0x2b1b, 0x2b1c, 1}, {0x2b50, 0x2b50, 1},
+		{0x2b55, 0x2b55, 1}, {0x2e80, 0x303e, 1}, {0x3041, 0x3247, 1}, {0x3250, 0xa4c6, 1},
+		{0xa960, 0xa97c, 1}, {0xac00, 0xd7a3, 1}, {0xf900, 0xfaff, 1}, {0xfe10, 0xfe19, 1},
+		{0xfe30, 0xfe6b, 1}, {0xff01, 0xff60, 1}, {0xffe0, 0xffe6, 1},
+	},
+	R32: []unicode.Range32{
+		{0x16fe0, 0x18d08, 1}, {0x1aff0, 0x1b2fb, 1}, {0x1d300, 0x1d376, 1}, {0x1f004, 0x1f004, 1},
+		{0x1f0cf, 0x1f0cf, 1}, {0x1f18e, 0x1f18e, 1}, {0x1f191, 0x1f19a, 1}, {0x1f200, 0x1f320, 1},
+		{0x1f32d, 0x1f335, 1}, {0x1f337, 0x1f37c, 1}, {0x1f37e, 0x1f393, 1}, {0x1f3a0, 0x1f3ca, 1},
+		{0x1f3cf, 0x1f3d3, 1}, {0x1f3e0, 0x1f3f0, 1}, {0x1f3f4, 0x1f3f4, 1}, {0x1f3f8, 0x1f43e, 1},
+		{0x1f440, 0x1f440, 1}, {0x1f442, 0x1f4fc, 1}, {0x1f4ff, 0x1f53d, 1}, {0x1f54b, 0x1f54e, 1},
+		{0x1f550, 0x1f567, 1}, {0x1f57a, 0x1f57a, 1}, {0x1f595, 0x1f596, 1}, {0x1f5a4, 0x1f5a4, 1},
+		{0x1f5fb, 0x1f64f, 1}, {0x1f680, 0x1f6c5, 1}, {0x1f6cc, 0x1f6cc, 1}, {0x1f6d0, 0x1f6d2, 1},
+		{0x1f6d5, 0x1f6df, 1}, {0x1f6eb, 0x1f6ec, 1}, {0x1f6f4, 0x1f6fc, 1}, {0x1f7e0, 0x1f7f0, 1},
+		{0x1f90c, 0x1f93a, 1}, {0x1f93c, 0x1f945, 1}, {0x1f947, 0x1f9ff, 1}, {0x1fa70, 0x1faf8, 1},
+		{0x20000, 0x3fffd, 1},
+	},
+}
+
+// runeWidth is how many cells a character takes. Accents that combine with the
+// character before them take none. Terminals differ on emoji built from
+// several characters, which are counted one by one here.
+func runeWidth(ch rune) int {
+	switch {
+	case ch < 0x300:
+		return 1
+	case unicode.In(ch, unicode.Mn, unicode.Me, unicode.Cf):
+		return 0
+	case unicode.Is(wide, ch):
+		return 2
+	}
+	return 1
 }
 
 // renderText writes runes to b, turning each '\n' into CR LF so a multi-line
@@ -869,15 +905,17 @@ func (r *Readline) drawSingleLine(line []rune, pos int, suggestion string) {
 	}
 	fmt.Print(b.String())
 
-	if end := len(line) + len(tail); end > pos {
-		fmt.Printf("\033[%dD", end-pos)
+	back := 0
+	for _, ch := range append(slices.Clone(line[pos:]), tail...) {
+		back += runeWidth(ch)
+	}
+	if back > 0 {
+		fmt.Printf("\033[%dD", back)
 	}
 }
 
 // displayWidth returns the number of terminal cells s occupies, ignoring ANSI
-// escape sequences (color codes in the prompt have zero width) and counting
-// every other rune as one cell. The editable line is ASCII, so single-width
-// counting is sufficient.
+// escape sequences (color codes in the prompt have zero width).
 func displayWidth(s string) int {
 	w := 0
 	for i := 0; i < len(s); {
@@ -905,9 +943,9 @@ func displayWidth(s string) int {
 			}
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
+		ch, size := utf8.DecodeRuneInString(s[i:])
 		i += size
-		w++
+		w += runeWidth(ch)
 	}
 	return w
 }
@@ -931,7 +969,7 @@ func (r *Readline) complete(line string, pos int) []Candidate {
 // defaultComplete provides basic command and path completion
 func (r *Readline) defaultComplete(line string, pos int) []string {
 	// Get the word being completed
-	lineUpToPos := line[:pos]
+	lineUpToPos := string([]rune(line)[:pos]) // pos counts characters
 	parts := strings.Fields(lineUpToPos)
 
 	// Check if we're completing a partial word

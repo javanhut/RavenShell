@@ -1097,7 +1097,19 @@ func (p *Parser) parseRedirectionTarget() ast.Expression {
 		return p.parsePath()
 
 	case token.STRING:
-		return p.parseStringLiteral()
+		// As in command arguments, adjacent quoted fragments (including
+		// unquoted escapes such as \') form one filename. Preserve each
+		// fragment's interpolation rules without parsing a general expression.
+		first := p.curToken
+		parts := []ast.Expression{p.parseStringLiteral()}
+		for p.peekTokenIs(token.STRING) && !p.peekToken.PrecededByWhitespace && !p.peekToken.PrecededByNewline {
+			p.nextToken()
+			parts = append(parts, p.parseStringLiteral())
+		}
+		if len(parts) == 1 {
+			return parts[0]
+		}
+		return &ast.WordExpression{Token: first, Parts: parts}
 
 	case token.DOLLAR:
 		return p.parseVariableReference()

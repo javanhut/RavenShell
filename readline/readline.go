@@ -867,11 +867,15 @@ func (r *Readline) renderEscapes(cols int, line []rune, pos int, suggestion stri
 		}
 	}
 
-	// 6) Move the cursor up to its target row, then across to its column. A
-	// pending wrap at the cursor means it logically sits at the start of the
-	// following row.
+	// 6) Move the cursor up to its target row, then across to its column. When
+	// the character it is on did not fit on the row, or the wrap is pending, it
+	// sits at the start of the following row.
 	curRow, curCol := layout(cols, plen, shown, pos)
-	if curCol >= cols {
+	under := 1
+	if pos < len(shown) && shown[pos] != '\n' {
+		under = max(under, runeWidth(shown[pos]))
+	}
+	if curCol+under > cols {
 		curRow, curCol = curRow+1, 0
 	}
 	if up := rows - 1 - curRow; up > 0 {

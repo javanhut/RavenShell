@@ -314,4 +314,11 @@ func TestLayoutCountsCells(t *testing.T) {
 			t.Errorf("%q ends at %d,%d, want %d,%d", tc.text, row, col, tc.row, tc.col)
 		}
 	}
+
+	// The cursor goes with the wide character it is on.
+	r := newTestReadline()
+	r.prompt = "> "
+	if r.renderEscapes(10, []rune("a日本語日"), 4, ""); r.oldrow != 1 {
+		t.Errorf("cursor on row %d, want 1, where the last character is", r.oldrow)
+	}
 }
